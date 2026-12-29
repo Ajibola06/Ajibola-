@@ -1,0 +1,155 @@
+<!doctype html>
+<meta charset="utf-8"><title>DICOM viewer</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: #000; color: #dce3e8; font: 14px system-ui, sans-serif }
+  header, footer { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 12px; background: #1b2228 }
+  button { background: #2b363f; color: inherit; border: 1px solid #44535f; border-radius: 4px; padding: 5px 10px; cursor: pointer }
+  button.on { background: #e8c15a; color: #000 }
+  main { flex: 1; position: relative; min-height: 0 }
+  canvas { position: absolute; width: 100%; height: 100%; cursor: crosshair; touch-action: none }
+  #hud { position: absolute; top: 10px; left: 12px; white-space: pre; pointer-events: none; text-shadow: 0 0 3px #000, 0 0 3px #000 }
+  #slice { flex: 1; min-width: 180px }
+</style>
+<header>
+  <label>Open folder <input id="folder" type="file" webkitdirectory multiple></label>
+  <span id="tools"><button data-tool="pan" class="on">Pan</button> <button data-tool="window">Window</button> <button data-tool="ruler">Ruler</button></span>
+  <span><button data-preset="80,40">Brain</button> <button data-preset="1500,-600">Lung</button> <button data-preset="2000,400">Bone</button></span>
+  <label>WW <input id="ww" type="range" min="1" max="4000" value="400"></label>
+  <label>WL <input id="wl" type="range" min="-1200" max="2000" value="40"></label>
+  <button id="reset">Reset view</button> <button id="clear">Clear rulers</button>
+</header>
+<main><canvas></canvas><div id="hud">Choose a folder of .dcm files.</div></main>
+<footer><input id="slice" type="range" min="0" max="0" value="0" aria-label="Slice"><span id="status">Wheel scrolls slices, Ctrl+wheel zooms, right-drag changes window.</span></footer>
+<script>
+const $ = s => document.querySelector(s);
+const canvas = $('canvas'), ctx = canvas.getContext('2d'), image = document.createElement('canvas');
+let series, index = 0, shown = null, tool = 'pan', ww = 400, wl = 40;
+let zoom = 1, pan = { x: 0, y: 0 }, drag = null, pending = null, rulers = {}, cache = new Map();
+
+const meta = () => series.slices[index];
+const spacing = m => m.spacing.length === 2 ? m.spacing : [1, 1];
+
+// one mapping between image pixels and screen, shared by drawing and measuring
+function transform() {
+  const m = meta(), [row, col] = spacing(m);
+  const fit = Math.min(canvas.clientWidth / (m.cols * col), canvas.clientHeight / (m.rows * row));
+  const sx = fit * zoom * col, sy = fit * zoom * row;
+  return { sx, sy, x: (canvas.clientWidth - m.cols * sx) / 2 + pan.x, y: (canvas.clientHeight - m.rows * sy) / 2 + pan.y };
+}
+const mouse = e => ({ x: e.offsetX, y: e.offsetY });
+const toImage = p => { const t = transform(); return { x: (p.x - t.x) / t.sx, y: (p.y - t.y) / t.sy }; };
+
+function window_() {
+  if (!shown) return;
+  const m = shown.meta;
+  image.width = m.cols; image.height = m.rows;
+  const g = image.getContext('2d'), out = g.createImageData(m.cols, m.rows);
+  for (let i = 0; i < shown.hu.length; i++) {
+    let v = ((shown.hu[i] - (wl - 0.5)) / Math.max(ww - 1, 1) + 0.5) * 255;
+    v = v < 0 ? 0 : v > 255 ? 255 : v;
+    if (m.invert) v = 255 - v;
+    out.data[i*4] = out.data[i*4+1] = out.data[i*4+2] = v;
+    out.data[i*4+3] = 255;
+  }
+  g.putImageData(out, 0, 0);
+  draw();
+}
+
+function draw() {
+  const dpr = devicePixelRatio || 1;
+  canvas.width = canvas.clientWidth * dpr; canvas.height = canvas.clientHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (!shown) return;
+  const m = shown.meta, t = transform(), cal = m.spacing.length === 2, [row, col] = spacing(m);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(image, t.x, t.y, m.cols * t.sx, m.rows * t.sy);
+  ctx.strokeStyle = ctx.fillStyle = '#e8c15a'; ctx.lineWidth = 1.5; ctx.font = '14px system-ui';
+  const screen = p => [t.x + p.x * t.sx, t.y + p.y * t.sy];
+  const lines = [...(rulers[index] || []), ...(pending ? [[pending, pending]] : [])];
+  for (const [a, b] of lines) {
+    const A = screen(a), B = screen(b);
+    ctx.beginPath(); ctx.moveTo(...A); ctx.lineTo(...B); ctx.stroke();
+    for (const P of [A, B]) ctx.fillRect(P[0] - 3, P[1] - 3, 6, 6);
+    if (a !== b) ctx.fillText(Math.hypot((b.x - a.x) * col, (b.y - a.y) * row).toFixed(1) + (cal ? ' mm' : ' px (uncalibrated)'), B[0] + 8, B[1] - 8);
+  }
+  $('#hud').textContent = `Patient ID: ${m.patientId}\nModality: ${m.modality}\nSlice: ${index + 1} / ${series.slices.length}\nSize: ${m.rows} × ${m.cols}\nPixel spacing: ${cal ? m.spacing.join(' × ') + ' mm' : 'not recorded'}\nWW ${Math.round(ww)} / WL ${Math.round(wl)}`;
+}
+
+async function show(i) {
+  if (!series) return;
+  index = Math.max(0, Math.min(series.slices.length - 1, i));
+  $('#slice').value = index; pending = null;
+  const wanted = index, key = series.id + ':' + wanted;
+  if (!cache.has(key)) cache.set(key, fetch('/api/slice/' + wanted).then(r => { if (!r.ok) throw new Error(); return r.arrayBuffer(); }));
+  try {
+    const buf = await cache.get(key);
+    if (wanted !== index) return; // user already scrolled on
+    shown = { hu: new Float32Array(buf), meta: series.slices[wanted] };
+    window_();
+  } catch { cache.delete(key); $('#status').textContent = 'Could not load that slice. Reload the folder.'; }
+}
+
+function setWindow(w, l) { ww = Math.max(1, w); wl = l; $('#ww').value = ww; $('#wl').value = wl; window_(); }
+
+$('#folder').onchange = async e => {
+  const form = new FormData();
+  for (const f of e.target.files) form.append('files', f);
+  $('#status').textContent = 'Loading…';
+  const res = await fetch('/api/series', { method: 'POST', body: form });
+  const data = await res.json();
+  const notes = Object.entries(data.skipped || {}).map(([why, n]) => `${n} skipped: ${why}`).join('; ');
+  if (!res.ok) return $('#status').textContent = `${data.error} ${notes}`;
+  series = data; cache = new Map(); rulers = {}; shown = null; zoom = 1; pan = { x: 0, y: 0 };
+  $('#slice').max = data.slices.length - 1;
+  $('#status').textContent = `${data.slices.length} slices loaded. ${data.otherSeries ? data.otherSeries + ' smaller series ignored. ' : ''}${notes}`;
+  const m = data.slices[data.slices.length >> 1];
+  setWindow(m.ww ?? m.max - m.min, m.wc ?? (m.max + m.min) / 2);
+  show(data.slices.length >> 1);
+};
+
+$('#slice').oninput = e => show(+e.target.value);
+$('#ww').oninput = e => setWindow(+e.target.value, wl);
+$('#wl').oninput = e => setWindow(ww, +e.target.value);
+document.querySelectorAll('[data-preset]').forEach(b => b.onclick = () => setWindow(...b.dataset.preset.split(',').map(Number)));
+document.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => {
+  tool = b.dataset.tool; pending = null;
+  document.querySelectorAll('[data-tool]').forEach(x => x.classList.toggle('on', x === b));
+  draw();
+});
+$('#reset').onclick = () => { zoom = 1; pan = { x: 0, y: 0 }; draw(); };
+$('#clear').onclick = () => { rulers = {}; pending = null; draw(); };
+
+canvas.onwheel = e => {
+  e.preventDefault();
+  if (!shown) return;
+  if (!e.ctrlKey) return show(index + Math.sign(e.deltaY));
+  const p = mouse(e), before = toImage(p);
+  zoom = Math.max(0.2, Math.min(20, zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
+  const t = transform(); // keep the point under the cursor fixed
+  pan.x += p.x - (t.x + before.x * t.sx); pan.y += p.y - (t.y + before.y * t.sy);
+  draw();
+};
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.onpointerdown = e => {
+  if (!shown || shown.meta !== meta()) return;
+  const mode = e.button === 2 ? 'window' : tool;
+  if (mode === 'ruler') {
+    const p = toImage(mouse(e));
+    if (p.x < 0 || p.y < 0 || p.x > meta().cols || p.y > meta().rows) return;
+    if (pending) { (rulers[index] ||= []).push([pending, p]); pending = null; } else pending = p;
+    return draw();
+  }
+  drag = { mode, x: e.clientX, y: e.clientY };
+  canvas.setPointerCapture(e.pointerId);
+};
+canvas.onpointermove = e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.mode === 'pan') { pan.x += dx; pan.y += dy; draw(); }
+  else setWindow(ww + dx * 4, wl + dy * 2);
+};
+canvas.onpointerup = canvas.onpointercancel = () => drag = null;
+onresize = draw;
+</script>
