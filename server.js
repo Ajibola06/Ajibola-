@@ -1,6 +1,7 @@
 const express = require('express');
 const multer = require('multer');
 const dicomParser = require('dicom-parser');
+const decompress = require('./decode');
 
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20e6, files: 2000 } });
@@ -12,19 +13,20 @@ const nums = (ds, tag) => (ds.string(tag) || '').split('\\').map(parseFloat).fil
 function parse(buf) {
   const ds = dicomParser.parseDicom(buf);
   const syntax = ds.string('x00020010');
-  if (syntax && !UNCOMPRESSED.includes(syntax)) throw new Error('compressed or big-endian file');
+  const packed = syntax && !UNCOMPRESSED.includes(syntax);
   const el = ds.elements.x7fe00010;
   const rows = ds.uint16('x00280010'), cols = ds.uint16('x00280011');
   if (!el || !rows || !cols) throw new Error('no image');
-  if (ds.uint16('x00280100') !== 16 || (ds.uint16('x00280002') || 1) !== 1) throw new Error('not 16-bit grayscale');
+  if (ds.uint16('x00280100') !== 16 || (ds.uint16('x00280002') || 1) !== 1) throw new Error(`not 16-bit grayscale (bits ${ds.uint16('x00280100')}, channels ${ds.uint16('x00280002')}, type ${ds.string('x00080060')}, format ${syntax})`);
   if ((nums(ds, 'x00280008')[0] || 1) > 1) throw new Error('multi-frame file');
-  if (el.length < rows * cols * 2) throw new Error('truncated pixel data');
+  if (!packed && el.length < rows * cols * 2) throw new Error('truncated pixel data');
 
   const stored = ds.uint16('x00280101') || 16;
   const signed = ds.uint16('x00280103') === 1;
   const slope = nums(ds, 'x00281053')[0] ?? 1;
   const intercept = nums(ds, 'x00281052')[0] ?? 0;
-  const view = new DataView(buf.buffer, buf.byteOffset + el.dataOffset, rows * cols * 2);
+  const view = packed ? decompress(dicomParser, ds, el, syntax, rows * cols)
+    : new DataView(buf.buffer, buf.byteOffset + el.dataOffset, rows * cols * 2);
   const hu = new Float32Array(rows * cols);
   const shift = 32 - stored;
   let min = Infinity, max = -Infinity;
